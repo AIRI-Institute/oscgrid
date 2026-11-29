@@ -1,3 +1,4 @@
+import json
 import os
 import random
 import shutil
@@ -23,6 +24,8 @@ import os
 sys.path.append(os.path.join(os.path.dirname(__file__), '..'))
 
 from models.models import Autoencoder, GRU, MultiScaleAttentionCNN, MLP, CNN, TransformerClassifier
+sys.path.append(os.path.dirname(os.path.abspath(__file__)))
+from splits import recording_split, split_integrity_report, check_class_coverage
 
 FRAME_SIZE = 32
 BOTTLENECK_DIM = 40
@@ -119,7 +122,11 @@ def seed_everything(seed: int = 42):
     torch.backends.cudnn.benchmark = False
 
 
-def load_data(file_csv):
+def load_data(file_csv, split_mode="block", split_seed=SEED,
+              require_class_coverage=False, split_report=None, stride=10):
+    """split_mode="block" (default) is the original per-block split.
+    split_mode="recording" holds out whole source recordings (issue #15);
+    see validation/splits.py. split_report: optional JSON output path."""
     # Load data from CSV file
     df = pd.read_csv(file_csv)
 
@@ -201,32 +208,63 @@ def load_data(file_csv):
     # 4) Keep only blocks with length >= FRAME_SIZE
     blocks_filtered = blocks[blocks["length"] >= FRAME_SIZE]
 
-    # Shuffle
-    blocks_filtered = blocks_filtered.sample(frac=1, random_state=SEED)
+    if split_mode == "block":
+        # Shuffle
+        blocks_filtered = blocks_filtered.sample(frac=1, random_state=SEED)
 
-    # Dictionaries to accumulate block_ids by dataset
-    split_blocks = {"train": [], "val": [], "test": []}
+        # Dictionaries to accumulate block_ids by dataset
+        split_blocks = {"train": [], "val": [], "test": []}
 
-    # For each class separately
-    for cls, grp in blocks_filtered.groupby("target"):
-        total_len = grp["length"].sum()
-        # How many measurements should go to each dataset for this class
-        thresholds = {name: total_len * frac for name, frac in RATIOS.items()}
-        # Accumulated length counters
-        acc = {"train": 0, "val": 0, "test": 0}
-        # Iterate through blocks
-        for block_id, row in grp.iterrows():
-            # Decide which dataset to put this block in
-            # Choose first dataset that hasn't reached its threshold
-            for name in ["val", "test", "train"]:
-                if (
-                    acc[name] + row["length"] <= thresholds[name]
-                    or name
-                    == "train"
-                ):
-                    split_blocks[name].append(block_id)
-                    acc[name] += row["length"]
-                    break
+        # For each class separately
+        for cls, grp in blocks_filtered.groupby("target"):
+            total_len = grp["length"].sum()
+            # How many measurements should go to each dataset for this class
+            thresholds = {name: total_len * frac for name, frac in RATIOS.items()}
+            # Accumulated length counters
+            acc = {"train": 0, "val": 0, "test": 0}
+            # Iterate through blocks
+            for block_id, row in grp.iterrows():
+                # Decide which dataset to put this block in
+                # Choose first dataset that hasn't reached its threshold
+                for name in ["val", "test", "train"]:
+                    if (
+                        acc[name] + row["length"] <= thresholds[name]
+                        or name
+                        == "train"
+                    ):
+                        split_blocks[name].append(block_id)
+                        acc[name] += row["length"]
+                        break
+        split_meta = {"split_mode": "block", "seed": SEED,
+                      "requested_ratios_by_class_rows": dict(RATIOS)}
+    elif split_mode == "recording":
+        # Whole source recordings go to exactly one split; the same eligible
+        # blocks (hence the same windows) are used, only reassigned.
+        split_blocks, split_meta = recording_split(
+            blocks_filtered, RATIOS, seed=split_seed)
+    else:
+        raise ValueError(f"Unknown split_mode: {split_mode!r}")
+
+    if split_mode == "recording" or split_report or require_class_coverage:
+        report = split_integrity_report(
+            blocks_filtered, split_blocks, FRAME_SIZE, stride)
+        report = {**split_meta, **report}
+        try:
+            check_class_coverage(report, require_class_coverage)
+        finally:
+            if split_report:
+                with open(split_report, "w") as f:
+                    json.dump(report, f, indent=2)
+                    f.write("\n")
+        print("Split integrity:", json.dumps({
+            "split_mode": report["split_mode"],
+            "source_recording_disjoint": report["source_recording_disjoint"],
+            "file_name_disjoint": report["file_name_disjoint"],
+            "recordings": {s: p["recordings"] for s, p in report["partitions"].items()},
+            "row_fraction": {s: round(p["row_fraction"], 4) for s, p in report["partitions"].items()},
+            "classes_missing": report["classes_missing"],
+            "status": report["status"],
+        }))
 
     # Now we have block_id lists for each dataset
     train_ids = set(split_blocks["train"])
@@ -474,6 +512,15 @@ def parse_args():
                        help='Use learning rate scheduler')
     parser.add_argument('--oversample', action='store_true',
                        help='Use oversampling for minority classes')
+    parser.add_argument('--split_mode', type=str, choices=['block', 'recording'], default='block',
+                       help="'block' (default): original per-(file_name, class)-block split. "
+                            "'recording': hold out whole source recordings (see issue #15)")
+    parser.add_argument('--split_seed', type=int, default=SEED,
+                       help='Seed for --split_mode recording (validation hold-out uses split_seed + 1)')
+    parser.add_argument('--require_class_coverage', action='store_true',
+                       help='Fail if any class is absent from train, val or test')
+    parser.add_argument('--split_report', type=str, default=None,
+                       help='Write a JSON split-integrity report to this path')
     return parser.parse_args()
 
 
@@ -493,7 +540,14 @@ if __name__ == "__main__":
         print("Please provide the correct path to your data file using --data_path argument.")
         sys.exit(1)
 
-    df_train, df_val, df_test = load_data(file_csv)
+    df_train, df_val, df_test = load_data(
+        file_csv,
+        split_mode=args.split_mode,
+        split_seed=args.split_seed,
+        require_class_coverage=args.require_class_coverage,
+        split_report=args.split_report,
+        stride=args.stride,
+    )
 
     train_dataset = CustomDataset(df_train, stride=args.stride)
     val_dataset = CustomDataset(df_val, stride=args.stride)
